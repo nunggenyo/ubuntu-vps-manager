@@ -3,13 +3,16 @@ from __future__ import annotations
 import time
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import (QGridLayout, QHBoxLayout, QListWidget, QScrollArea, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QGridLayout, QHBoxLayout, QListWidget, QPushButton, QScrollArea, QVBoxLayout,
+                               QWidget)
 
 from ..context import AppContext
 from ..services import server_tasks, system_info
 from ..workers import run_async
 from .common import require_session, run_task
-from .widgets import Badge, Card, Gauge, LineChart, PageHeader, StatCard, button, confirm, label
+from .input_dialog import ask_inputs
+from .widgets import (Badge, Card, Gauge, LineChart, PageHeader, StatCard, button, confirm, label, repolish,
+                      warn)
 
 
 class DashboardPage(QWidget):
@@ -21,6 +24,10 @@ class DashboardPage(QWidget):
         self._ip: str = "-"
         self._ip_at = 0.0
         self._server_id: int | None = None
+        self._installed: dict[str, bool] = {}   # status pasang terakhir yang dikesan pada VPS aktif
+        self._detecting = False
+        self._detect_again = False
+        self.op_buttons: dict[str, QPushButton] = {}
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -86,12 +93,14 @@ class DashboardPage(QWidget):
         row2.addWidget(svc, 2)
 
         mgmt = Card("Server management")
-        mgmt.body.addWidget(label("One-click administration – no terminal needed. Output appears in Execution Logs.", "Muted", True))
+        mgmt.body.addWidget(label("One-click administration – no terminal needed. Output appears in Execution Logs. "
+                             "Alat yang sudah dipasang bertukar kepada butang Uninstall (dengan pengesahan).", "Muted", True))
         mg = QGridLayout()
         mg.setSpacing(8)
         for i, op in enumerate(server_tasks.OPERATIONS):
             kind = "danger" if op.key in ("shutdown", "reboot", "restart") else "secondary"
             b = button(op.label, kind, lambda o=op: self.run_operation(o), op.description)
+            self.op_buttons[op.key] = b
             mg.addWidget(b, i // 3, i % 3)
         mgmt.body.addLayout(mg)
         mgmt.body.addStretch()
@@ -117,8 +126,11 @@ class DashboardPage(QWidget):
             self._ip, self._ip_at = "-", 0.0
             self.chart.clear()
             self._reset_values()
+            self._installed = {}
+            self._apply_ops()
         self._update_state()
         self.poll()
+        self._refresh_states()
 
     def _reset_values(self) -> None:
         for c in (self.c_os, self.c_host, self.c_up, self.c_ip):
@@ -141,10 +153,14 @@ class DashboardPage(QWidget):
             self.c_ssh.set("Disconnected", "Connect from VPS Manager" if not s else f"{s.name} is offline")
             if sess is None:
                 self._reset_values()
+                if self._installed:
+                    self._installed = {}
+                    self._apply_ops()
 
     def showEvent(self, e) -> None:  # noqa: N802
         super().showEvent(e)
         self.poll()
+        self._refresh_states()
 
     def poll(self) -> None:
         sess = self.ctx.active_session()
@@ -188,16 +204,81 @@ class DashboardPage(QWidget):
         self.svc_list.addItems(sorted(i.services))
 
     # -------------------------------------------------------- operations --
+    def _refresh_states(self) -> None:
+        """Kesan (di thread latar) alat mana yang sudah dipasang, kemudian kemas kini butang."""
+        sess = self.ctx.active_session()
+        if sess is None:
+            if self._installed:
+                self._installed = {}
+                self._apply_ops()
+            return
+        if self._detecting:
+            self._detect_again = True
+            return
+        self._detecting = True
+
+        def finish() -> None:
+            self._detecting = False
+            if self._detect_again:
+                self._detect_again = False
+                self._refresh_states()
+
+        def ok(states) -> None:
+            if self.ctx.active_session() is sess:
+                self._installed = dict(states)
+                self._apply_ops()
+            finish()
+
+        run_async(lambda: server_tasks.detect_installed(sess), ok, lambda _exc: finish())
+
+    def _apply_ops(self) -> None:
+        """Tukar teks/gaya butang: Install <-> Uninstall; lumpuhkan operasi yang keperluannya belum dipasang."""
+        connected = self.ctx.active_session() is not None
+        for op in server_tasks.OPERATIONS:
+            b = self.op_buttons.get(op.key)
+            if b is None:
+                continue
+            installed = connected and self._installed.get(op.key, False)
+            if op.installable:
+                b.setText(op.uninstall_label if installed else op.label)
+                b.setToolTip(op.uninstall_description if installed else op.description)
+                b.setProperty("kind", "danger" if installed else "secondary")
+                repolish(b)
+            if op.requires:
+                need = server_tasks.OPERATIONS_BY_KEY[op.requires]
+                blocked = connected and op.requires in self._installed and not self._installed[op.requires]
+                b.setEnabled(not blocked)
+                b.setToolTip(f"Pasang {need.label.replace('Install ', '')} dahulu." if blocked else op.description)
+
     def run_operation(self, op: server_tasks.Operation) -> None:
         sess = require_session(self.ctx, self)
         if not sess:
             return
-        if op.critical and not confirm(self, op.label, op.confirm or f"Run '{op.label}' on {sess.server.name}?"):
-            return
         sid = sess.server.id
+        if op.requires and self._installed and not self._installed.get(op.requires, False):
+            need = server_tasks.OPERATIONS_BY_KEY[op.requires]
+            warn(self, op.label, f"Pasang {need.label.replace('Install ', '')} dahulu sebelum menggunakan '{op.label}'.")
+            return
+        installed = op.installable and self._installed.get(op.key, False)
+        if installed:  # sudah dipasang -> butang ini ialah Uninstall; sentiasa minta pengesahan
+            text = op.uninstall_confirm or f"Buang '{op.label.replace('Install ', '')}' daripada {sess.server.name}?"
+            if not confirm(self, op.uninstall_label, text, yes="Uninstall"):
+                return
+            name, steps = f"{op.uninstall_label} – {sess.server.name}", list(op.uninstall_steps)
+        else:
+            if op.critical and not confirm(self, op.label, op.confirm or f"Run '{op.label}' on {sess.server.name}?"):
+                return
+            steps = list(op.steps)
+            if op.fields:  # operasi yang memerlukan maklumat: tanya dahulu
+                values = ask_inputs(self, op.label, op.prompt, op.fields, op.prompt_ok)
+                if values is None:
+                    return
+                steps = list(op.build(values)) if op.build else steps
+            name = f"{op.label} – {sess.server.name}"
 
         def done(task) -> None:
             if op.disconnects and task.status == "Success" and sid is not None:
                 self.ctx.disconnect_server(sid)
+            self._refresh_states()  # status pasang mungkin berubah
 
-        run_task(self.ctx, self, f"{op.label} – {sess.server.name}", list(op.steps), sess, done)
+        run_task(self.ctx, self, name, steps, sess, done)
