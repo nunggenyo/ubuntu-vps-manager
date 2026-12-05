@@ -1,0 +1,105 @@
+# =====================================
+# Python
+# =====================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# =====================================
+# Virtual Environment
+# =====================================
+venv/
+.venv/
+env/
+ENV/
+
+# =====================================
+# Python Packaging
+# =====================================
+build/
+dist/
+*.egg-info/
+.eggs/
+wheels/
+pip-wheel-metadata/
+
+# =====================================
+# PyInstaller
+# =====================================
+*.spec.bak
+*.manifest
+*.dist/
+*.build/
+
+# PyInstaller generated files
+# Jangan ignore fail .spec kerana biasanya perlu disimpan dalam Git.
+
+# =====================================
+# IDE / Editors
+# =====================================
+.vscode/
+.idea/
+*.code-workspace
+
+# =====================================
+# Testing / Coverage
+# =====================================
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.hypothesis/
+
+# =====================================
+# Type Checking / Linters
+# =====================================
+.mypy_cache/
+.pyre/
+.ruff_cache/
+
+# =====================================
+# Logs / Temporary Files
+# =====================================
+*.log
+*.tmp
+*.bak
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# =====================================
+# Environment Variables / Secrets
+# =====================================
+.env
+.env.*
+!.env.example
+
+# =====================================
+# Database
+# =====================================
+*.sqlite
+*.sqlite3
+*.db
+
+# =====================================
+# PySide6 / Qt
+# =====================================
+.qt_for_python/
+.qtcreator/
+*.qrc.py
+
+# =====================================
+# OS
+# =====================================
+Desktop.ini
+
+# =====================================
+# Application Data
+# =====================================
+logs/
+temp/
+cache/
