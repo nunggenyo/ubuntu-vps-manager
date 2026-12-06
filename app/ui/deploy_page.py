@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
+
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QAbstractItemView, QGridLayout, QHBoxLayout, QHeaderView, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QGridLayout, QHBoxLayout, QHeaderView, QMenu, QMessageBox,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..context import AppContext
 from ..models import DeploymentProfile
@@ -20,7 +22,7 @@ class DeployPage(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 20)
         lay.setSpacing(14)
-        lay.addWidget(PageHeader("Deployment", "Save a deployment profile once – next time select it and click Deploy"))
+        lay.addWidget(PageHeader("Deployment", "Deploy sekali; selepas itu butang menjadi Update (segerak kod & mulakan semula, Nginx/SSL tidak disentuh)"))
 
         bar = QHBoxLayout()
         bar.addWidget(button("＋ New Profile", "primary", self.new))
@@ -36,7 +38,7 @@ class DeployPage(QWidget):
         lay.addLayout(bar)
 
         self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(["Profile", "VPS", "Application", "Method", "Domain", "Remote directory", "Last deployed"])
+        self.table.setHorizontalHeaderLabels(["Profile", "VPS", "Application", "Method", "Domain", "Remote directory", "Last deployed / updated"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -46,6 +48,8 @@ class DeployPage(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.itemSelectionChanged.connect(self._selected_changed)
         self.table.doubleClicked.connect(lambda _i: self.deploy())
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._menu)
         lay.addWidget(self.table, 1)
 
         self.detail = Card("Profile details")
@@ -84,6 +88,11 @@ class DeployPage(QWidget):
         p = self.selected()
         for b in (self.edit_btn, self.dup_btn, self.del_btn, self.deploy_btn):
             b.setEnabled(p is not None and (b is not self.deploy_btn or self.running is None))
+        deployed = p is not None and self._is_deployed(p)
+        self.deploy_btn.setText("⟳  Update" if deployed else "🚀  Deploy")
+        self.deploy_btn.setToolTip("Segerak kod terkini & mulakan semula aplikasi. Nginx dan SSL tidak disentuh. "
+                                   "Klik kanan profil untuk Deploy penuh." if deployed
+                                   else "Deploy penuh kali pertama (pasang kebergantungan, Nginx, SSL jika ditanda)")
         while self.grid.count():
             w = self.grid.takeAt(0).widget()
             if w:
@@ -144,24 +153,64 @@ class DeployPage(QWidget):
         p = self.selected()
         if p and confirm(self, "Delete profile", f"Delete deployment profile '{p.name}'?\n(The deployed site on the server is not touched.)", yes="Delete"):
             self.ctx.db.delete_profile(p.id)
+            self.ctx.db.set_setting(self._cfg_key(p), "")
             self.refresh()
 
-    def deploy(self) -> None:
+    # -------------------------------------------------- deploy / update --
+    @staticmethod
+    def _cfg_key(p: DeploymentProfile) -> str:
+        return f"deploy_cfg_{p.id}"  # garis dasar konfigurasi infrastruktur semasa Deploy penuh terakhir
+
+    def _is_deployed(self, p: DeploymentProfile) -> bool:
+        return bool(self.ctx.db.last_deployed(p.id))
+
+    def _store_baseline(self, p: DeploymentProfile) -> None:
+        self.ctx.db.set_setting(self._cfg_key(p), json.dumps(deploy.infra_snapshot(p)))
+
+    def _menu(self, pos) -> None:
+        item = self.table.itemAt(pos)
+        if item is None:
+            return
+        self.table.selectRow(item.row())
         p = self.selected()
         if not p or self.running:
             return
+        menu = QMenu(self)
+        if self._is_deployed(p):
+            a_update = menu.addAction("⟳  Update (segerak kod & mulakan semula)")
+            a_full = menu.addAction("🚀  Deploy penuh semula…")
+        else:
+            a_update, a_full = None, menu.addAction("🚀  Deploy")
+        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen is a_update:
+            self._update(p)
+        elif chosen is a_full:
+            self._full_deploy(p, again=self._is_deployed(p))
+
+    def deploy(self) -> None:
+        """Butang utama: Deploy untuk profil baharu; Update untuk profil yang sudah di-deploy."""
+        p = self.selected()
+        if not p or self.running:
+            return
+        if self._is_deployed(p):
+            self._update(p)
+        else:
+            self._full_deploy(p)
+
+    def _target(self, p: DeploymentProfile):
         problems = deploy.validate(p)
         if problems:
             warn(self, "Profile needs attention", "\n".join(f"• {x}" for x in problems))
-            return
+            return None
         server = self.ctx.db.get_server(p.server_id)
         if not server:
             warn(self, "No target VPS", "The target VPS of this profile no longer exists. Edit the profile and choose another.")
-            return
-        if not confirm(self, "Deploy", f"Deploy '{p.name}' ({p.app_type}) to {server.name}?\n\n"
-                       f"Remote directory: {p.remote_dir}\nDomain: {p.domain or '—'}", danger=False, yes="Deploy"):
-            return
+            return None
+        return server
 
+    def _launch(self, p: DeploymentProfile, server, title: str, make_steps, on_ok) -> None:
         def connected(ok: bool, msg: str) -> None:
             if not ok:
                 if msg != "Cancelled":
@@ -170,16 +219,80 @@ class DeployPage(QWidget):
             sess = self.ctx.session_for(server.id)
             if sess is None:
                 return
-            steps = deploy.build_steps(p, server)
+            steps = make_steps(server)
 
             def done(task: Task) -> None:
                 self.running = None
                 if task.status == STATUS_OK:
                     self.ctx.db.mark_deployed(p.id)
+                    on_ok()
                 self.refresh()
 
-            self.running = self.ctx.tasks.submit(f"Deploy {p.name} → {server.name}", sess, steps, done)
+            self.running = self.ctx.tasks.submit(f"{title} {p.name} → {server.name}", sess, steps, done)
             self._selected_changed()
             self.ctx.navigate.emit("logs")
 
         self.ctx.connect_server(server, self, connected)
+
+    def _full_deploy(self, p: DeploymentProfile, again: bool = False, confirmed: bool = False) -> None:
+        server = self._target(p)
+        if not server:
+            return
+        if not confirmed:
+            if again:
+                text = (f"Deploy PENUH '{p.name}' ({p.app_type}) ke {server.name}?\n\n"
+                        "Ini menulis semula konfigurasi Nginx, menjalankan semula langkah SSL (jika ditanda) dan "
+                        "memulakan semula aplikasi dari awal. Jika hanya kod yang berubah, gunakan Update.\n\n"
+                        f"Remote directory: {p.remote_dir}\nDomain: {p.domain or '—'}")
+                yes = "Deploy penuh"
+            else:
+                text = (f"Deploy '{p.name}' ({p.app_type}) to {server.name}?\n\n"
+                        f"Remote directory: {p.remote_dir}\nDomain: {p.domain or '—'}")
+                yes = "Deploy"
+            if not confirm(self, "Deploy", text, danger=False, yes=yes):
+                return
+        self._launch(p, server, "Deploy", lambda srv: deploy.build_steps(p, srv), lambda: self._store_baseline(p))
+
+    def _update(self, p: DeploymentProfile) -> None:
+        server = self._target(p)
+        if not server:
+            return
+        try:
+            raw = self.ctx.db.get_setting(self._cfg_key(p), "")
+            baseline = json.loads(raw) if raw else None
+        except ValueError:
+            baseline = None
+        head = f"Update '{p.name}' ({p.app_type}) pada {server.name}?\n\n"
+        tail = "Hanya kod disegerakkan dan aplikasi dimulakan semula. Nginx dan SSL tidak diubah."
+        if baseline is None:
+            text = (head + tail + "\n\nProfil ini di-deploy sebelum ciri Update wujud, jadi konfigurasi tidak dapat "
+                    "dibandingkan. Update menganggap domain, port dan tetapan lain sama seperti di server. "
+                    "Jika anda pernah mengubahnya selepas deploy, gunakan Deploy penuh (klik kanan profil).")
+            if not confirm(self, "Update", text, danger=False, yes="Update"):
+                return
+        else:
+            changes = deploy.infra_changes(p, baseline)
+            if changes:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle("Konfigurasi profil berubah")
+                box.setText("Konfigurasi profil berubah sejak Deploy penuh terakhir:\n\n"
+                            + "\n".join(f"• {c}" for c in changes)
+                            + "\n\nUpdate TIDAK menerapkan perubahan ini (ia hanya menyegerakkan kod). Untuk menerapkannya "
+                              "perlu Deploy penuh, yang menulis semula Nginx dan menjalankan semula langkah SSL.")
+                b_full = box.addButton("Deploy penuh", QMessageBox.ButtonRole.AcceptRole)
+                b_upd = box.addButton("Update sahaja", QMessageBox.ButtonRole.ActionRole)
+                box.addButton("Batal", QMessageBox.ButtonRole.RejectRole)
+                box.setDefaultButton(b_full)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is b_full:
+                    self._full_deploy(p, again=True, confirmed=True)
+                    return
+                if clicked is not b_upd:
+                    return
+            elif not confirm(self, "Update", head + tail, danger=False, yes="Update"):
+                return
+        # garis dasar hanya direkod jika belum ada; jika ada perubahan, ia kekal supaya amaran terus muncul
+        self._launch(p, server, "Update", lambda srv: deploy.build_update_steps(p, srv),
+                     (lambda: self._store_baseline(p)) if baseline is None else (lambda: None))

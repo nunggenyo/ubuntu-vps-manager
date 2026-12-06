@@ -281,3 +281,135 @@ def build_steps(profile: DeploymentProfile, server: Server) -> list[Step]:
     host = profile.domain or server.host
     steps.append(Step("Finish", func=lambda ctx: ctx.log(f"✔ Deployment complete → http://{host}/")))
     return steps
+
+
+# =========================================================================== #
+# Mod UPDATE: segerak kod terkini & mulakan semula aplikasi sahaja.
+# TIDAK menyentuh Nginx, SSL/certbot, unit systemd, PM2 startup atau pemasangan apt.
+# =========================================================================== #
+INFRA_LABELS = {
+    "name": "Nama profil (menentukan nama PM2/servis)", "server_id": "VPS sasaran", "app_type": "Jenis aplikasi",
+    "remote_dir": "Direktori remote", "domain": "Domain", "port": "Port", "start_command": "Start command",
+    "entry": "Entry WSGI", "build_dir": "Build dir", "ssl": "SSL", "ssl_email": "E-mel SSL",
+}
+
+
+def infra_snapshot(profile: DeploymentProfile) -> dict:
+    """Tetapan yang hanya diterapkan oleh Deploy PENUH (Nginx/SSL/PM2/systemd). Update tidak menerapkannya."""
+    o, t = profile.options, profile.app_type
+    snap: dict = {"name": slug(profile.name), "server_id": profile.server_id, "app_type": t,
+                  "remote_dir": posixpath.normpath(profile.remote_dir.strip() or "/"),
+                  "domain": profile.domain.strip().lower(), "ssl": bool(o.get("ssl")),
+                  "ssl_email": (o.get("ssl_email") or "").strip()}
+    if t in ("Node.js", "Python", "Django", "Flask"):
+        snap.update(port=int(o.get("port") or 0), start_command=(o.get("start_command") or "").strip(),
+                    entry=(o.get("entry") or "").strip())
+    else:
+        snap["build_dir"] = (o.get("build_dir") or "").strip()  # menentukan root Nginx untuk React (Git)
+    return snap
+
+
+def infra_changes(profile: DeploymentProfile, baseline: dict) -> list[str]:
+    """Senarai perubahan konfigurasi infrastruktur berbanding semasa Deploy penuh terakhir."""
+    cur = infra_snapshot(profile)
+    out = []
+    for k in sorted(set(cur) | set(baseline)):
+        if cur.get(k) != baseline.get(k):
+            out.append(f"{INFRA_LABELS.get(k, k)}: {baseline.get(k, '—')!s} → {cur.get(k, '—')!s}")
+    return out
+
+
+def _update_guard(profile: DeploymentProfile, rd: str, name: str) -> Step:
+    """Pastikan aplikasi benar-benar sudah ada di server sebelum menyentuh apa-apa."""
+    t, q_rd = profile.app_type, shlex.quote(rd)
+    checks = [f"[ -d {q_rd} ]"]
+    if t == "Node.js":
+        checks.append(f"command -v pm2 >/dev/null 2>&1 && pm2 describe {shlex.quote(name)} >/dev/null 2>&1")
+    elif t in ("Python", "Django", "Flask"):
+        checks.append(f"systemctl cat uvm-{name} >/dev/null 2>&1")
+    else:
+        site = f"{nginx_conf.SITES_AVAILABLE}/{nginx_conf.site_filename(profile.domain or name)}"
+        checks.append(f"[ -f {shlex.quote(site)} ]")
+    msg = "Aplikasi belum ada di server (atau telah dibuang). Jalankan Deploy penuh dahulu (klik kanan profil)."
+    return Step("Semak aplikasi di server", " && ".join(checks) + f" || {{ echo {shlex.quote(msg)} >&2; exit 1; }}")
+
+
+def _update_sync(profile: DeploymentProfile, rd: str) -> list[Step]:
+    """Segerak kod sahaja (tanpa mkdir/chown rekursif, tanpa apt)."""
+    if profile.method == "SFTP Upload":
+        return [_upload_step("Upload project files via SFTP", profile.local_dir, rd, contents_only=True)]
+    url = profile.options.get("git_url", "")
+    branch = profile.options.get("git_branch") or "main"
+    q_rd, q_url, q_br = (shlex.quote(x) for x in (rd, url, branch))
+    return [Step("Sync Git repository",
+                 f"if [ -d {q_rd}/.git ]; then cd {q_rd} && git fetch --all --prune && "
+                 f"git checkout {q_br} && git reset --hard {shlex.quote('origin/' + branch)}; "
+                 f"else git clone --branch {q_br} {q_url} {q_rd}; fi")]
+
+
+def build_update_steps(profile: DeploymentProfile, server: Server) -> list[Step]:
+    """Langkah untuk mengemas kini aplikasi yang SUDAH di-deploy supaya server ikut kod terkini."""
+    rd = posixpath.normpath(profile.remote_dir.strip())
+    q_rd = shlex.quote(rd)
+    opts, t = profile.options, profile.app_type
+    name = slug(profile.name)
+    sftp = profile.method == "SFTP Upload"
+    steps: list[Step] = [_update_guard(profile, rd, name)]
+
+    if t in ("Static Website", "React"):
+        build_cmd = opts.get("build_command") or DEFAULT_BUILD
+        if t == "React" and sftp:
+            if opts.get("build_local", True):
+                steps.append(Step("Build React app locally", func=lambda ctx: _run_local(ctx, build_cmd, profile.local_dir)))
+            holder: dict[str, str] = {}
+
+            def locate(ctx: StepContext) -> None:
+                found = _detect_build_dir(profile.local_dir, opts.get("build_dir", ""))
+                if not found:
+                    raise RuntimeError("Build output folder (dist/build/out) not found in the project.")
+                holder["dir"] = found
+                ctx.log(f"Build output: {found}")
+
+            def upload(ctx: StepContext) -> None:
+                up, sk = upload_path(ctx.session, holder["dir"], rd, progress=ctx.progress, log=ctx.log,
+                                     cancel=ctx.cancel_event, contents_only=True, excludes=set())
+                ctx.log(f"Upload finished: {up} file(s) transferred, {sk} unchanged.")
+
+            steps += [Step("Locate build output", func=locate), Step("Upload build output via SFTP", func=upload)]
+        else:
+            steps += _update_sync(profile, rd)
+            if t == "React":
+                steps.append(Step("Build React app on server", f"cd {q_rd} && {build_cmd}"))
+        steps.append(Step("Set read permissions", f"chmod -R a+rX {q_rd}", sudo=True))
+
+    elif t == "Node.js":
+        steps += _update_sync(profile, rd)
+        steps.append(Step("Install dependencies", f"cd {q_rd} && npm install --omit=dev"))
+        if opts.get("build_command"):
+            steps.append(Step("Build application", f"cd {q_rd} && {opts['build_command']}"))
+        q_name = shlex.quote(name)
+        # reload/restart (bukan delete + start): PORT dan tetapan PM2 sedia ada kekal
+        steps.append(Step("Reload application (PM2)", f"pm2 reload {q_name} || pm2 restart {q_name}"))
+        steps.append(Step("Save PM2 process list", "pm2 save", ignore_error=True))
+        steps.append(Step("Check application", f"sleep 2; pm2 describe {q_name} | grep -E 'status|restarts' || true"))
+
+    else:  # Python / Django / Flask
+        steps += _update_sync(profile, rd)
+        steps.append(Step("Update dependencies",
+                          f"cd {q_rd} || exit 1; [ -d venv ] || python3 -m venv venv; "
+                          "if [ -f requirements.txt ]; then ./venv/bin/pip install -r requirements.txt; "
+                          "else echo 'No requirements.txt found - skipping'; fi"))
+        if t == "Django":  # migrasi gagal = berhenti SEBELUM restart, supaya versi lama terus berjalan
+            steps.append(Step("Run database migrations", f"cd {q_rd} && ./venv/bin/python manage.py migrate --noinput"))
+            steps.append(Step("Collect static files",
+                              f"cd {q_rd} && ./venv/bin/python manage.py collectstatic --noinput", ignore_error=True))
+        svc = f"uvm-{name}"
+        steps.append(Step("Restart service", f"systemctl restart {svc}", sudo=True))
+        steps.append(Step("Check service", f"sleep 3; systemctl is-active --quiet {svc} || "
+                          f"{{ journalctl -u {svc} -n 40 --no-pager; echo 'Service failed to start' >&2; exit 1; }}; "
+                          f"echo '{svc} is active'", sudo=True))
+
+    scheme = "https" if opts.get("ssl") and profile.domain else "http"
+    host = profile.domain or server.host
+    steps.append(Step("Finish", func=lambda ctx: ctx.log(f"✔ Update selesai → {scheme}://{host}/")))
+    return steps
